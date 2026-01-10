@@ -36,14 +36,14 @@ final class StreamLogCore {
     private var observers: [NSObjectProtocol] = []
     private var isConnecting = false
     private var isConnected = false
-    private var heartbeatTimer: Timer?
-    private var lastPongTime: Date?
+    private var heartbeatTask: Task<Void, Never>?
+    private var pingTimeoutTask: Task<Void, Never>?
     private var lastConnectedEndpoint: NWEndpoint?
     private var awaitingPong = false
     private var pingSequence = 0
     private var cachedRetryAttempts = 0
     private var isRetryingCachedEndpoint = false
-    private var reconnectWorkItem: DispatchWorkItem?
+    private var reconnectTask: Task<Void, Never>?
     private var pendingLogEntries: [LogEntry] = []
 
     private static let pingInterval: TimeInterval = 5.0
@@ -70,7 +70,9 @@ final class StreamLogCore {
         let defaults = StreamLogCore.defaultDeviceInfo()
         self.deviceName = deviceName ?? defaults.name
         self.deviceId = defaults.id
-        startStreaming()
+        Task { @MainActor [weak self] in
+            self?.startStreaming()
+        }
         #else
         _ = subsystem
         _ = serviceType
@@ -87,33 +89,31 @@ final class StreamLogCore {
 
     #if DEBUG
     func send(_ entry: LogEntry) {
-        let sendBlock = { [weak self] in
-            guard let self = self else { return }
-            self.trimPendingLogEntries(now: entry.timestamp)
-            if self.isConnected, let streamer = self.streamer, streamer.canSend {
-                streamer.send(entry)
-            } else {
-                self.pendingLogEntries.append(entry)
-                self.trimPendingLogEntries(now: entry.timestamp)
-            }
-        }
-
-        if Thread.isMainThread {
-            sendBlock()
-        } else {
-            DispatchQueue.main.async(execute: sendBlock)
+        Task { @MainActor [weak self] in
+            self?.enqueue(entry)
         }
     }
 
+    @MainActor
+    private func enqueue(_ entry: LogEntry) {
+        trimPendingLogEntries(now: entry.timestamp)
+        if isConnected, let streamer = streamer, streamer.canSend {
+            streamer.send(entry)
+        } else {
+            pendingLogEntries.append(entry)
+            trimPendingLogEntries(now: entry.timestamp)
+        }
+    }
+
+    @MainActor
     private func startStreaming() {
         isConnecting = false
         isConnected = false
         stopHeartbeat()
         awaitingPong = false
-        lastPongTime = nil
         pingSequence = 0
-        reconnectWorkItem?.cancel()
-        reconnectWorkItem = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
 
         if let streamer = streamer {
             streamer.onReady = nil
@@ -129,6 +129,7 @@ final class StreamLogCore {
         beginReconnectSequence()
     }
 
+    @MainActor
     private func connect(to endpoint: NWEndpoint) {
         guard streamer == nil, !isConnecting else { return }
         isConnecting = true
@@ -136,21 +137,10 @@ final class StreamLogCore {
 
         let streamer = TCPStreamer(endpoint: endpoint)
         streamer.onReady = { [weak self] in
-            guard let self = self else { return }
-            self.isConnecting = false
-            self.isConnected = true
-            self.lastConnectedEndpoint = endpoint
-            self.lastPongTime = Date()
-            self.awaitingPong = false
-            self.isRetryingCachedEndpoint = false
-            self.cachedRetryAttempts = 0
-            self.startHeartbeat()
-            self.flushPendingLogEntries()
+            self?.handleConnectionReady()
         }
         streamer.onPong = { [weak self] in
-            guard let self = self else { return }
-            self.lastPongTime = Date()
-            self.awaitingPong = false
+            self?.handlePong()
         }
         streamer.onDisconnect = { [weak self] in
             self?.handleConnectionDead()
@@ -159,6 +149,7 @@ final class StreamLogCore {
         streamer.start()
     }
 
+    @MainActor
     private func setupObserversIfNeeded() {
         #if canImport(UIKit)
         guard observers.isEmpty else { return }
@@ -167,12 +158,15 @@ final class StreamLogCore {
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.startStreaming()
+            Task { @MainActor in
+                self?.startStreaming()
+            }
         }
         observers.append(token)
         #endif
     }
 
+    @MainActor
     private func beginReconnectSequence() {
         cachedRetryAttempts = 0
         isRetryingCachedEndpoint = false
@@ -183,6 +177,7 @@ final class StreamLogCore {
         }
     }
 
+    @MainActor
     private func attemptCachedConnect(to endpoint: NWEndpoint) {
         guard cachedRetryAttempts < StreamLogCore.cachedRetryLimit else {
             isRetryingCachedEndpoint = false
@@ -195,8 +190,9 @@ final class StreamLogCore {
         connect(to: endpoint)
     }
 
+    @MainActor
     private func scheduleCachedRetry() {
-        guard let endpoint = lastConnectedEndpoint else {
+        guard lastConnectedEndpoint != nil else {
             isRetryingCachedEndpoint = false
             startBrowsing()
             return
@@ -208,15 +204,26 @@ final class StreamLogCore {
             return
         }
 
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.attemptCachedConnect(to: endpoint)
+        reconnectTask?.cancel()
+        reconnectTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            let delay = UInt64(StreamLogCore.cachedRetryInterval * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: delay)
+            if Task.isCancelled {
+                return
+            }
+            guard let endpoint = self.lastConnectedEndpoint else {
+                self.isRetryingCachedEndpoint = false
+                self.startBrowsing()
+                return
+            }
+            self.attemptCachedConnect(to: endpoint)
         }
-        reconnectWorkItem?.cancel()
-        reconnectWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + StreamLogCore.cachedRetryInterval, execute: workItem)
     }
 
+    @MainActor
     private func startBrowsing() {
+        browser?.stop()
         let browser = BonjourBrowser(serviceType: serviceType)
         browser.onService = { [weak self] endpoint in
             self?.connect(to: endpoint)
@@ -225,40 +232,54 @@ final class StreamLogCore {
         browser.start()
     }
 
+    @MainActor
     private func startHeartbeat() {
-        let startBlock = { [weak self] in
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
-            self.heartbeatTimer?.invalidate()
-            self.heartbeatTimer = Timer.scheduledTimer(
-                withTimeInterval: StreamLogCore.pingInterval,
-                repeats: true
-            ) { [weak self] _ in
-                self?.sendPing()
+            let interval = UInt64(StreamLogCore.pingInterval * 1_000_000_000)
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: interval)
+                if Task.isCancelled {
+                    return
+                }
+                self.sendPing()
             }
         }
-
-        if Thread.isMainThread {
-            startBlock()
-        } else {
-            DispatchQueue.main.async(execute: startBlock)
-        }
     }
 
+    @MainActor
     private func stopHeartbeat() {
-        let stopBlock = { [weak self] in
-            self?.heartbeatTimer?.invalidate()
-            self?.heartbeatTimer = nil
-        }
-
-        if Thread.isMainThread {
-            stopBlock()
-        } else {
-            DispatchQueue.main.async(execute: stopBlock)
-        }
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        pingTimeoutTask?.cancel()
+        pingTimeoutTask = nil
     }
 
+    @MainActor
+    private func handleConnectionReady() {
+        isConnecting = false
+        isConnected = true
+        if let endpoint = streamer?.connectionEndpoint {
+            lastConnectedEndpoint = endpoint
+        }
+        awaitingPong = false
+        isRetryingCachedEndpoint = false
+        cachedRetryAttempts = 0
+        startHeartbeat()
+        flushPendingLogEntries()
+    }
+
+    @MainActor
+    private func handlePong() {
+        awaitingPong = false
+        pingTimeoutTask?.cancel()
+        pingTimeoutTask = nil
+    }
+
+    @MainActor
     private func sendPing() {
-        guard streamer != nil else { return }
+        guard isConnected, let streamer = streamer, streamer.canSend else { return }
 
         if awaitingPong {
             handleConnectionDead()
@@ -269,29 +290,28 @@ final class StreamLogCore {
         pingSequence += 1
         let pingId = pingSequence
         let ping = PingMessage(type: "ping", ts: Date().timeIntervalSince1970)
-        streamer?.send(ping)
+        streamer.send(ping)
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + StreamLogCore.pongTimeout) { [weak self] in
+        pingTimeoutTask?.cancel()
+        pingTimeoutTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
+            let timeout = UInt64(StreamLogCore.pongTimeout * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: timeout)
+            if Task.isCancelled {
+                return
+            }
             guard self.awaitingPong, self.pingSequence == pingId else { return }
             self.handleConnectionDead()
         }
     }
 
+    @MainActor
     private func handleConnectionDead() {
-        if !Thread.isMainThread {
-            DispatchQueue.main.async { [weak self] in
-                self?.handleConnectionDead()
-            }
-            return
-        }
-
         stopHeartbeat()
         awaitingPong = false
-        lastPongTime = nil
         pingSequence = 0
-        reconnectWorkItem?.cancel()
-        reconnectWorkItem = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
         isConnected = false
 
         if let streamer = streamer {
@@ -310,6 +330,7 @@ final class StreamLogCore {
         }
     }
 
+    @MainActor
     private func flushPendingLogEntries() {
         guard isConnected, let streamer = streamer, streamer.canSend else { return }
         let now = Date().timeIntervalSince1970
@@ -322,6 +343,7 @@ final class StreamLogCore {
         }
     }
 
+    @MainActor
     private func trimPendingLogEntries(now: TimeInterval) {
         guard !pendingLogEntries.isEmpty else { return }
         let cutoff = now - StreamLogCore.pendingWindow

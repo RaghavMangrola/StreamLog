@@ -38,6 +38,11 @@ TUI advertises, apps connect:
 
 - **LogEntry.swift** - Codable model for log entries with JSON key mapping (`ts` for timestamp, `deviceId` for device identifier).
 
+### Concurrency Notes
+
+- StreamLogCore schedules heartbeats, pong timeouts, and reconnect retries via `Task`, with state pinned to the `@MainActor`.
+- `TCPStreamer` and Bonjour callbacks run on the main actor so StreamLogCore never races across threads.
+
 ### Wire Format
 
 Each log entry is JSON followed by newline:

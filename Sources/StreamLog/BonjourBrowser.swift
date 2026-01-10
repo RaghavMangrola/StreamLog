@@ -7,7 +7,7 @@ final class BonjourBrowser {
     private let queue = DispatchQueue(label: "streamlog.bonjour")
     private var browser: NWBrowser?
 
-    var onService: ((NWEndpoint) -> Void)?
+    var onService: (@MainActor (NWEndpoint) -> Void)?
 
     init(serviceType: String) {
         self.serviceType = serviceType
@@ -45,7 +45,9 @@ final class BonjourBrowser {
 
     private func handle(result: NWBrowser.Result) {
         guard case .service = result.endpoint else { return }
-        onService?(result.endpoint)
+        Task { @MainActor [weak self] in
+            self?.onService?(result.endpoint)
+        }
     }
 }
 #endif

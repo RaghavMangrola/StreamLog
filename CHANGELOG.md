@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.4.0
+- Migrate heartbeat/reconnect control to Swift concurrency (`Task` + `@MainActor`) for safer isolation.
+
 ## 0.3.0
 - Cache recent unsent logs and flush on reconnect.
 

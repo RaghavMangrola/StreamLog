@@ -2,19 +2,25 @@
 import Foundation
 import Network
 
+@MainActor
 final class TCPStreamer {
     private let endpoint: NWEndpoint
     private let queue = DispatchQueue(label: "streamlog.tcp")
     private var connection: NWConnection?
     private var isReady = false
     private var receiveBuffer = Data()
+    private var receiveTask: Task<Void, Never>?
 
-    var onReady: (() -> Void)?
-    var onDisconnect: (() -> Void)?
-    var onPong: (() -> Void)?
+    var onReady: (@MainActor () -> Void)?
+    var onDisconnect: (@MainActor () -> Void)?
+    var onPong: (@MainActor () -> Void)?
 
     var canSend: Bool {
         isReady && connection != nil
+    }
+
+    var connectionEndpoint: NWEndpoint {
+        endpoint
     }
 
     init(endpoint: NWEndpoint) {
@@ -26,19 +32,8 @@ final class TCPStreamer {
 
         let connection = NWConnection(to: endpoint, using: .tcp)
         connection.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .ready:
-                self?.isReady = true
-                self?.startReceiving()
-                self?.onReady?()
-            case .failed, .cancelled:
-                self?.isReady = false
-                self?.connection = nil
-                self?.onDisconnect?()
-            case .waiting:
-                self?.isReady = false
-            default:
-                break
+            Task { @MainActor in
+                self?.handleStateUpdate(state)
             }
         }
 
@@ -47,6 +42,8 @@ final class TCPStreamer {
     }
 
     func stop() {
+        receiveTask?.cancel()
+        receiveTask = nil
         connection?.cancel()
         connection = nil
         isReady = false
@@ -54,40 +51,75 @@ final class TCPStreamer {
     }
 
     func send<T: Encodable>(_ message: T) {
-        guard isReady, connection != nil else { return }
+        guard isReady, let connection = connection else { return }
 
-        queue.async { [weak self] in
-            guard let self = self, self.isReady, let connection = self.connection else { return }
+        do {
+            var data = try JSONEncoder().encode(message)
+            data.append(0x0A)
+            connection.send(content: data, completion: .contentProcessed { error in
+                if error != nil {
+                    connection.cancel()
+                }
+            })
+        } catch {
+            return
+        }
+    }
 
-            do {
-                var data = try JSONEncoder().encode(message)
-                data.append(0x0A)
-                connection.send(content: data, completion: .contentProcessed { error in
-                    if error != nil {
-                        connection.cancel()
-                    }
-                })
-            } catch {
+    private func startReceiving() {
+        receiveTask?.cancel()
+        receiveTask = Task { @MainActor [weak self] in
+            await self?.receiveLoop()
+        }
+    }
+
+    private func handleStateUpdate(_ state: NWConnection.State) {
+        switch state {
+        case .ready:
+            isReady = true
+            startReceiving()
+            onReady?()
+        case .failed, .cancelled:
+            isReady = false
+            connection = nil
+            receiveTask?.cancel()
+            receiveTask = nil
+            onDisconnect?()
+        case .waiting:
+            isReady = false
+        default:
+            break
+        }
+    }
+
+    private func receiveLoop() async {
+        while !Task.isCancelled {
+            let (data, isComplete, error) = await receiveChunk()
+            if Task.isCancelled {
+                return
+            }
+
+            if let data, !data.isEmpty {
+                receiveBuffer.append(data)
+                handleReceiveBuffer()
+            }
+
+            if error != nil || isComplete {
+                connection?.cancel()
                 return
             }
         }
     }
 
-    private func startReceiving() {
-        connection?.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] data, _, isComplete, error in
-            guard let self = self else { return }
+    private func receiveChunk() async -> (Data?, Bool, NWError?) {
+        guard let connection = connection else {
+            return (nil, true, nil)
+        }
 
-            if let data, !data.isEmpty {
-                self.receiveBuffer.append(data)
-                self.handleReceiveBuffer()
+        return await withCheckedContinuation { continuation in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1024) { data, _, isComplete, error in
+                continuation.resume(returning: (data, isComplete, error))
             }
-
-            if error != nil || isComplete {
-                self.connection?.cancel()
-                return
-            }
-
-            self.startReceiving()
         }
     }
 
