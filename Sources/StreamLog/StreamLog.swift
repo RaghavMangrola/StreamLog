@@ -35,6 +35,7 @@ final class StreamLogCore {
     private var streamer: TCPStreamer?
     private var observers: [NSObjectProtocol] = []
     private var isConnecting = false
+    private var isConnected = false
     private var heartbeatTimer: Timer?
     private var lastPongTime: Date?
     private var lastConnectedEndpoint: NWEndpoint?
@@ -43,11 +44,14 @@ final class StreamLogCore {
     private var cachedRetryAttempts = 0
     private var isRetryingCachedEndpoint = false
     private var reconnectWorkItem: DispatchWorkItem?
+    private var pendingLogEntries: [LogEntry] = []
 
     private static let pingInterval: TimeInterval = 5.0
     private static let pongTimeout: TimeInterval = 3.0
     private static let cachedRetryLimit = 3
     private static let cachedRetryInterval: TimeInterval = 0.5
+    private static let pendingWindow: TimeInterval = 120.0
+    private static let pendingMaxEntries = 1000
     #endif
 
     private init() {
@@ -83,11 +87,27 @@ final class StreamLogCore {
 
     #if DEBUG
     func send(_ entry: LogEntry) {
-        streamer?.send(entry)
+        let sendBlock = { [weak self] in
+            guard let self = self else { return }
+            self.trimPendingLogEntries(now: entry.timestamp)
+            if self.isConnected, let streamer = self.streamer, streamer.canSend {
+                streamer.send(entry)
+            } else {
+                self.pendingLogEntries.append(entry)
+                self.trimPendingLogEntries(now: entry.timestamp)
+            }
+        }
+
+        if Thread.isMainThread {
+            sendBlock()
+        } else {
+            DispatchQueue.main.async(execute: sendBlock)
+        }
     }
 
     private func startStreaming() {
         isConnecting = false
+        isConnected = false
         stopHeartbeat()
         awaitingPong = false
         lastPongTime = nil
@@ -118,12 +138,14 @@ final class StreamLogCore {
         streamer.onReady = { [weak self] in
             guard let self = self else { return }
             self.isConnecting = false
+            self.isConnected = true
             self.lastConnectedEndpoint = endpoint
             self.lastPongTime = Date()
             self.awaitingPong = false
             self.isRetryingCachedEndpoint = false
             self.cachedRetryAttempts = 0
             self.startHeartbeat()
+            self.flushPendingLogEntries()
         }
         streamer.onPong = { [weak self] in
             guard let self = self else { return }
@@ -270,6 +292,7 @@ final class StreamLogCore {
         pingSequence = 0
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
+        isConnected = false
 
         if let streamer = streamer {
             streamer.onReady = nil
@@ -284,6 +307,28 @@ final class StreamLogCore {
             scheduleCachedRetry()
         } else {
             beginReconnectSequence()
+        }
+    }
+
+    private func flushPendingLogEntries() {
+        guard isConnected, let streamer = streamer, streamer.canSend else { return }
+        let now = Date().timeIntervalSince1970
+        trimPendingLogEntries(now: now)
+        guard !pendingLogEntries.isEmpty else { return }
+        let entries = pendingLogEntries
+        pendingLogEntries.removeAll(keepingCapacity: false)
+        for entry in entries {
+            streamer.send(entry)
+        }
+    }
+
+    private func trimPendingLogEntries(now: TimeInterval) {
+        guard !pendingLogEntries.isEmpty else { return }
+        let cutoff = now - StreamLogCore.pendingWindow
+        pendingLogEntries.removeAll { $0.timestamp < cutoff }
+        let overflow = pendingLogEntries.count - StreamLogCore.pendingMaxEntries
+        if overflow > 0 {
+            pendingLogEntries.removeFirst(overflow)
         }
     }
     #endif

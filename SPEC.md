@@ -166,12 +166,11 @@ In release builds:
 
 ### Buffering & Backpressure
 
-**Policy: Drop logs when stream unavailable.**
+**Policy: Cache recent unsent logs.**
 
-- No ring buffer or queue
-- If not connected, logs go only to OSLog
-- Zero memory overhead when not streaming
-- Simplest implementation, OSLog is the source of truth
+- Keep the last 2 minutes of logs while disconnected (max 1000 entries)
+- Flush cached logs on reconnect before streaming new entries
+- Drop older cached entries outside the window
 
 ### Backgrounding Behavior
 

@@ -13,6 +13,10 @@ final class TCPStreamer {
     var onDisconnect: (() -> Void)?
     var onPong: (() -> Void)?
 
+    var canSend: Bool {
+        isReady && connection != nil
+    }
+
     init(endpoint: NWEndpoint) {
         self.endpoint = endpoint
     }
