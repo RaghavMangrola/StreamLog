@@ -93,9 +93,10 @@ StreamLog.configure(
 2. **Discovery**: On configure(), start browsing for `_fieldlog._tcp`
 3. **Connection**: When service found, connect via TCP
 4. **Streaming**: Send JSON lines for each log entry
-5. **Disconnection**: If connection drops, stop streaming (logs still go to OSLog)
-6. **Backgrounding**: On app foreground, re-browse and reconnect
-7. **Release builds**: All streaming code compiled out via `#if DEBUG`
+5. **Heartbeat**: Send `ping` every 5s, expect `pong` within 3s, mark dead if missing
+6. **Disconnection**: On disconnect or timeout, stop heartbeat and retry cached endpoint before Bonjour
+7. **Backgrounding**: On app foreground, re-browse and reconnect
+8. **Release builds**: All streaming code compiled out via `#if DEBUG`
 
 ### Wire Format (JSON Lines)
 
@@ -116,6 +117,30 @@ Fields:
 - `message`: Formatted log message
 - `device`: Device name (e.g., "iPhone", "iPad")
 - `deviceId`: Last 4 characters of device identifier (for uniqueness)
+
+### Heartbeat Protocol
+
+All messages are JSON objects terminated by newline (`\n`).
+
+Ping (iOS to server):
+```json
+{"type":"ping","ts":1704825600.123}
+```
+
+Pong (server to iOS):
+```json
+{"type":"pong","ts":1704825600.123}
+```
+
+Notes:
+- `ts` is a Unix timestamp with milliseconds.
+- Pong echoes the ping timestamp for latency measurement.
+- Log messages do **not** include a `type` field.
+
+Timing parameters:
+- Ping interval: 5 seconds
+- Pong timeout: 3 seconds
+- Cached endpoint retries: 3 attempts, 500ms apart, then Bonjour discovery
 
 ### Build Configuration
 
