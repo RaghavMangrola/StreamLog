@@ -1,7 +1,9 @@
 import Foundation
 import os
 
-public struct StreamLogger {
+/// Drop-in for `os.Logger`: writes to OSLog and, in debug builds, streams to the listener.
+/// Safe to store in a global or static `let` and call from any thread.
+public struct StreamLogger: Sendable {
     public let category: String
 
     public init(category: String) {
@@ -10,7 +12,7 @@ public struct StreamLogger {
 
     public func debug(
         _ message: String,
-        file: String = #file,
+        file: String = #fileID,
         line: Int = #line,
         function: String = #function
     ) {
@@ -19,7 +21,7 @@ public struct StreamLogger {
 
     public func info(
         _ message: String,
-        file: String = #file,
+        file: String = #fileID,
         line: Int = #line,
         function: String = #function
     ) {
@@ -28,7 +30,7 @@ public struct StreamLogger {
 
     public func notice(
         _ message: String,
-        file: String = #file,
+        file: String = #fileID,
         line: Int = #line,
         function: String = #function
     ) {
@@ -37,7 +39,7 @@ public struct StreamLogger {
 
     public func warning(
         _ message: String,
-        file: String = #file,
+        file: String = #fileID,
         line: Int = #line,
         function: String = #function
     ) {
@@ -46,7 +48,7 @@ public struct StreamLogger {
 
     public func error(
         _ message: String,
-        file: String = #file,
+        file: String = #fileID,
         line: Int = #line,
         function: String = #function
     ) {
@@ -60,35 +62,38 @@ public struct StreamLogger {
         line: Int,
         function: String
     ) {
-        let osLogger = Logger(subsystem: StreamLogCore.shared.subsystem, category: category)
+        let configuration: StreamLogConfiguration = StreamLogConfigurationStore.shared.current
+        let osLogger: Logger = Logger(subsystem: configuration.subsystem, category: category)
 
+        // `message` is a runtime String, which OSLog redacts as <private> by default.
+        // It is already fully formatted, so mark it public or Console.app shows nothing useful.
         switch level {
         case .debug:
-            osLogger.debug("\(message)")
+            osLogger.debug("\(message, privacy: .public)")
         case .info:
-            osLogger.info("\(message)")
+            osLogger.info("\(message, privacy: .public)")
         case .notice:
-            osLogger.notice("\(message)")
+            osLogger.notice("\(message, privacy: .public)")
         case .warning:
-            osLogger.error("\(message)")
+            osLogger.warning("\(message, privacy: .public)")
         case .error:
-            osLogger.fault("\(message)")
+            osLogger.error("\(message, privacy: .public)")
         }
 
         #if DEBUG
-        let entry = LogEntry(
+        let entry: LogEntry = LogEntry(
             timestamp: Date().timeIntervalSince1970,
-            subsystem: StreamLogCore.shared.subsystem,
+            subsystem: configuration.subsystem,
             category: category,
             level: level,
-            file: StreamLogCore.shared.fileName(from: file),
+            file: fileName(fromFileID: file),
             line: line,
             function: function,
             message: message,
-            device: StreamLogCore.shared.deviceName,
-            deviceId: StreamLogCore.shared.deviceId
+            device: configuration.deviceName,
+            deviceId: configuration.deviceId
         )
-        StreamLogCore.shared.send(entry)
+        LogPipeline.shared.submit(entry)
         #endif
     }
 }

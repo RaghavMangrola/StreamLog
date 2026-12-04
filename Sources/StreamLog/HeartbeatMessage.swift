@@ -1,11 +1,11 @@
 import Foundation
 
-struct PingMessage: Codable {
+struct PingMessage: Codable, Sendable {
     let type: String
     let ts: Double
 }
 
-struct PongMessage: Codable {
+struct PongMessage: Codable, Sendable {
     let type: String
     let ts: Double
 }

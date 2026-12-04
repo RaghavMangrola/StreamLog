@@ -75,7 +75,7 @@ Maps directly to OSLogType:
 | `.info`   | `.info`   |
 | `.notice` | `.default`|
 | `.warning`| `.error`  |
-| `.error`  | `.fault`  |
+| `.error`  | `.error`  |
 
 ### Configuration Options
 
@@ -94,9 +94,11 @@ StreamLog.configure(
 3. **Connection**: When service found, connect via TCP
 4. **Streaming**: Send JSON lines for each log entry
 5. **Heartbeat**: Send `ping` every 5s, expect `pong` within 3s, mark dead if missing
-6. **Disconnection**: On disconnect or timeout, stop heartbeat and retry cached endpoint before Bonjour
-7. **Backgrounding**: On app foreground, re-browse and reconnect
-8. **Release builds**: All streaming code compiled out via `#if DEBUG`
+6. **Connect timeout**: A connection that is not ready within 5s (2s when retrying the cached endpoint), or that enters `.waiting`, is treated as failed
+7. **Disconnection**: On disconnect or timeout, stop heartbeat and retry cached endpoint before Bonjour
+8. **Backgrounding**: On app foreground, reconnect only if not connected; a live connection gets an immediate ping
+9. **Ordering**: Entries pass from any thread to the main actor through one `AsyncStream`, so they arrive in the order logged
+10. **Release builds**: All streaming code compiled out via `#if DEBUG`
 
 ### Wire Format (JSON Lines)
 
@@ -147,18 +149,17 @@ Timing parameters:
 All streaming code is wrapped in `#if DEBUG`:
 
 ```swift
-public func info(_ message: String, file: String = #file, line: Int = #line, function: String = #function) {
-    let entry = LogEntry(level: .info, message: message, file: file, line: line, function: function)
-    osLogger.info("\(message)")
+public func info(_ message: String, file: String = #fileID, line: Int = #line, function: String = #function) {
+    osLogger.info("\(message, privacy: .public)")
 
     #if DEBUG
-    StreamLog.shared.send(entry)
+    LogPipeline.shared.submit(entry)
     #endif
 }
 ```
 
 In release builds:
-- `StreamLog.configure()` is a no-op
+- `StreamLog.configure()` only sets the OSLog subsystem
 - No Bonjour browsing
 - No TCP connections
 - No memory overhead from buffering
@@ -171,21 +172,21 @@ In release builds:
 - Keep the last 2 minutes of logs while disconnected (max 1000 entries)
 - Flush cached logs on reconnect before streaming new entries
 - Drop older cached entries outside the window
+- Backpressure: at most 500 sends in flight on the socket; beyond that, entries go to the cache and flush as the socket drains
 
 ### Backgrounding Behavior
 
 - When app enters background: TCP connection will naturally close
-- When app returns to foreground: Re-browse for service and reconnect
+- When app returns to foreground: reconnect if disconnected, otherwise send an immediate ping
 - Implemented via `NotificationCenter` observers for `UIApplication.didBecomeActiveNotification`
 
 ### Privacy
 
 The wrapper logs **formatted strings only**, not the raw interpolation with privacy hints.
 
-Since this is a debug-only tool:
-- OSLog still handles privacy correctly in its own storage
-- The stream receives the formatted message (which respects OSLog's formatting)
-- In practice, debug builds often don't care about privacy redaction
+The message is a pre-formatted runtime `String`, which OSLog would redact as `<private>`
+outside the debugger. StreamLog therefore logs it with `privacy: .public`, so messages
+are readable in Console.app. Do not log secrets through StreamLogger.
 
 ## Go Listener Package
 

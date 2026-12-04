@@ -40,8 +40,10 @@ TUI advertises, apps connect:
 
 ### Concurrency Notes
 
-- StreamLogCore schedules heartbeats, pong timeouts, and reconnect retries via `Task`, with state pinned to the `@MainActor`.
-- `TCPStreamer` and Bonjour callbacks run on the main actor so StreamLogCore never races across threads.
+- Swift 6 language mode. `StreamLogCore`, `TCPStreamer` and `BonjourBrowser` are `@MainActor`; Network.framework callbacks are delivered on `.main` and entered with `MainActor.assumeIsolated`.
+- `StreamLogger` (any thread) reads config from the lock-protected `StreamLogConfigurationStore` and hands entries to `LogPipeline` (an `AsyncStream`), which the core drains on the main actor in order.
+- Pure helpers (`PendingLogBuffer`, `LineBuffer`, `connectionStateAction`) hold the testable logic.
+- `STREAMLOG_INTEGRATION=1 swift test` runs an end-to-end Bonjour/TCP test.
 
 ### Wire Format
 
@@ -53,6 +55,6 @@ Each log entry is JSON followed by newline:
 ### Release Behavior
 
 All streaming code is compiled out via `#if DEBUG`. In release builds:
-- `StreamLog.configure()` is a no-op
+- `StreamLog.configure()` only sets the OSLog subsystem
 - No Bonjour browsing or TCP connections
 - Only `os.Logger` calls remain

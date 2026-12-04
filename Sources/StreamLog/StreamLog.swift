@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 #if canImport(UIKit)
 import UIKit
@@ -9,363 +10,332 @@ import Network
 #endif
 
 public enum StreamLog {
+    /// Call once at launch, from the main thread (e.g. in your App or AppDelegate init).
+    /// In release builds this only sets the OSLog subsystem; nothing is streamed.
+    @MainActor
     public static func configure(
         subsystem: String,
         serviceType: String = "_fieldlog._tcp",
         deviceName: String? = nil
     ) {
-        StreamLogCore.shared.configure(
+        let device: (name: String, id: String) = StreamLog.defaultDeviceInfo()
+        let configuration: StreamLogConfiguration = StreamLogConfiguration(
             subsystem: subsystem,
             serviceType: serviceType,
-            deviceName: deviceName
+            deviceName: deviceName ?? device.name,
+            deviceId: device.id
         )
-    }
-}
+        StreamLogConfigurationStore.shared.update(configuration)
 
-final class StreamLogCore {
-    static let shared = StreamLogCore()
-
-    private(set) var subsystem: String
-    private var serviceType: String
-    private(set) var deviceName: String
-    private(set) var deviceId: String
-
-    #if DEBUG
-    private var browser: BonjourBrowser?
-    private var streamer: TCPStreamer?
-    private var observers: [NSObjectProtocol] = []
-    private var isConnecting = false
-    private var isConnected = false
-    private var heartbeatTask: Task<Void, Never>?
-    private var pingTimeoutTask: Task<Void, Never>?
-    private var lastConnectedEndpoint: NWEndpoint?
-    private var awaitingPong = false
-    private var pingSequence = 0
-    private var cachedRetryAttempts = 0
-    private var isRetryingCachedEndpoint = false
-    private var reconnectTask: Task<Void, Never>?
-    private var pendingLogEntries: [LogEntry] = []
-
-    private static let pingInterval: TimeInterval = 5.0
-    private static let pongTimeout: TimeInterval = 3.0
-    private static let cachedRetryLimit = 3
-    private static let cachedRetryInterval: TimeInterval = 0.5
-    private static let pendingWindow: TimeInterval = 120.0
-    private static let pendingMaxEntries = 1000
-    #endif
-
-    private init() {
-        let bundleId = Bundle.main.bundleIdentifier ?? "com.app"
-        subsystem = bundleId
-        serviceType = "_fieldlog._tcp"
-        let defaults = StreamLogCore.defaultDeviceInfo()
-        deviceName = defaults.name
-        deviceId = defaults.id
-    }
-
-    func configure(subsystem: String, serviceType: String, deviceName: String?) {
         #if DEBUG
-        self.subsystem = subsystem
-        self.serviceType = serviceType
-        let defaults = StreamLogCore.defaultDeviceInfo()
-        self.deviceName = deviceName ?? defaults.name
-        self.deviceId = defaults.id
-        Task { @MainActor [weak self] in
-            self?.startStreaming()
-        }
-        #else
-        _ = subsystem
-        _ = serviceType
-        _ = deviceName
+        StreamLogCore.shared.start(serviceType: serviceType)
         #endif
     }
 
-    func fileName(from path: String) -> String {
-        if let last = path.split(separator: "/").last {
-            return String(last)
-        }
-        return path
-    }
-
-    #if DEBUG
-    func send(_ entry: LogEntry) {
-        Task { @MainActor [weak self] in
-            self?.enqueue(entry)
-        }
-    }
-
     @MainActor
+    private static func defaultDeviceInfo() -> (name: String, id: String) {
+        #if canImport(UIKit)
+        let name: String = UIDevice.current.name
+        let rawId: String = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+        #else
+        let name: String = Host.current().localizedName ?? "Device"
+        let rawId: String = ProcessInfo.processInfo.globallyUniqueString
+        #endif
+
+        let compact: String = rawId.replacingOccurrences(of: "-", with: "")
+        let suffix: String = String(compact.suffix(4))
+        return (name: name, id: suffix.isEmpty ? "0000" : suffix)
+    }
+}
+
+/// StreamLog's own problems (e.g. missing Local Network permission) go to the Xcode console.
+enum StreamLogDiagnostics {
+    private static let logger: Logger = Logger(subsystem: "StreamLog", category: "StreamLog")
+
+    static func warn(_ message: String) {
+        logger.warning("[StreamLog] \(message, privacy: .public)")
+    }
+}
+
+#if DEBUG
+/// Thread-safe, ordered hand-off from any logging thread to the main actor.
+/// `yield` is synchronous, so entries keep the order they were logged in.
+final class LogPipeline: Sendable {
+    static let shared: LogPipeline = LogPipeline()
+    static let bufferLimit: Int = 5000
+
+    let stream: AsyncStream<LogEntry>
+    private let continuation: AsyncStream<LogEntry>.Continuation
+
+    private init() {
+        var captured: AsyncStream<LogEntry>.Continuation?
+        stream = AsyncStream(bufferingPolicy: .bufferingNewest(LogPipeline.bufferLimit)) { continuation in
+            captured = continuation
+        }
+        continuation = captured!
+    }
+
+    func submit(_ entry: LogEntry) {
+        continuation.yield(entry)
+    }
+}
+
+@MainActor
+final class StreamLogCore {
+    static let shared: StreamLogCore = StreamLogCore()
+
+    private static let pingInterval: TimeInterval = 5.0
+    private static let pongTimeout: TimeInterval = 3.0
+    private static let cachedRetryLimit: Int = 3
+    private static let reconnectDelay: TimeInterval = 0.5
+    /// A cached Bonjour endpoint whose listener is gone sits in `.preparing` until the
+    /// connect timeout fires, so keep cached attempts short before falling back to browsing.
+    private static let cachedConnectTimeout: TimeInterval = 2.0
+    private static let browseRestartDelay: TimeInterval = 2.0
+    private static let pendingWindow: TimeInterval = 120.0
+    private static let pendingMaxEntries: Int = 1000
+
+    private var serviceType: String = StreamLogConfiguration.defaultServiceType
+    private var isStarted: Bool = false
+    private var consumerTask: Task<Void, Never>?
+    private var observers: [NSObjectProtocol] = []
+
+    private var browser: BonjourBrowser?
+    private var streamer: TCPStreamer?
+    private var lastConnectedEndpoint: NWEndpoint?
+    private var cachedRetryAttempts: Int = 0
+    private var isRetryingCachedEndpoint: Bool = false
+    private var reconnectTask: Task<Void, Never>?
+
+    private var heartbeatTask: Task<Void, Never>?
+    private var pongTimeoutTask: Task<Void, Never>?
+    private var awaitingPong: Bool = false
+
+    private var pending: PendingLogBuffer = PendingLogBuffer(
+        window: StreamLogCore.pendingWindow,
+        maxEntries: StreamLogCore.pendingMaxEntries
+    )
+
+    private init() {}
+
+    func start(serviceType: String) {
+        if serviceType != self.serviceType {
+            lastConnectedEndpoint = nil
+        }
+        self.serviceType = serviceType
+
+        if !isStarted {
+            isStarted = true
+            startConsumingEntries()
+            setupObservers()
+        }
+        restartConnection()
+    }
+
+    // MARK: - Log entries
+
+    private func startConsumingEntries() {
+        let stream: AsyncStream<LogEntry> = LogPipeline.shared.stream
+        consumerTask = Task { @MainActor [weak self] in
+            for await entry in stream {
+                self?.enqueue(entry)
+            }
+        }
+    }
+
     private func enqueue(_ entry: LogEntry) {
-        trimPendingLogEntries(now: entry.timestamp)
-        if isConnected, let streamer = streamer, streamer.canSend {
+        if pending.isEmpty, let streamer = streamer, streamer.canSendLogs {
             streamer.send(entry)
-        } else {
-            pendingLogEntries.append(entry)
-            trimPendingLogEntries(now: entry.timestamp)
+            return
+        }
+        pending.append(entry, now: Date().timeIntervalSince1970)
+        flushPending()
+    }
+
+    private func flushPending() {
+        guard let streamer = streamer, streamer.canSendLogs, !pending.isEmpty else { return }
+        let now: TimeInterval = Date().timeIntervalSince1970
+        let entries: [LogEntry] = pending.drain(now: now)
+        var index: Int = 0
+        while index < entries.count && streamer.canSendLogs {
+            streamer.send(entries[index])
+            index += 1
+        }
+        if index < entries.count {
+            pending.prepend(Array(entries[index...]), now: now)
         }
     }
 
-    @MainActor
-    private func startStreaming() {
-        isConnecting = false
-        isConnected = false
-        stopHeartbeat()
-        awaitingPong = false
-        pingSequence = 0
-        reconnectTask?.cancel()
-        reconnectTask = nil
+    // MARK: - Connection lifecycle
 
-        if let streamer = streamer {
-            streamer.onReady = nil
-            streamer.onDisconnect = nil
-            streamer.onPong = nil
-            streamer.stop()
-        }
-        streamer = nil
-        browser?.stop()
-
-        setupObserversIfNeeded()
-
-        beginReconnectSequence()
-    }
-
-    @MainActor
-    private func connect(to endpoint: NWEndpoint) {
-        guard streamer == nil, !isConnecting else { return }
-        isConnecting = true
-        browser?.stop()
-
-        let streamer = TCPStreamer(endpoint: endpoint)
-        streamer.onReady = { [weak self] in
-            self?.handleConnectionReady()
-        }
-        streamer.onPong = { [weak self] in
-            self?.handlePong()
-        }
-        streamer.onDisconnect = { [weak self] in
-            self?.handleConnectionDead()
-        }
-        self.streamer = streamer
-        streamer.start()
-    }
-
-    @MainActor
-    private func setupObserversIfNeeded() {
+    private func setupObservers() {
         #if canImport(UIKit)
         guard observers.isEmpty else { return }
-        let token = NotificationCenter.default.addObserver(
+        let token: NSObjectProtocol = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
-            queue: nil
+            queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                self?.startStreaming()
+            MainActor.assumeIsolated {
+                self?.handleDidBecomeActive()
             }
         }
         observers.append(token)
         #endif
     }
 
-    @MainActor
-    private func beginReconnectSequence() {
+    /// Only reconnect if we are not already connected; a live connection just gets
+    /// an immediate heartbeat so a socket that died in the background is noticed quickly.
+    private func handleDidBecomeActive() {
+        if let streamer = streamer {
+            if streamer.isReady {
+                sendPing()
+            }
+            // Still connecting: TCPStreamer's connect timeout covers it.
+            return
+        }
+        restartConnection()
+    }
+
+    private func restartConnection() {
+        tearDownConnection()
         cachedRetryAttempts = 0
         isRetryingCachedEndpoint = false
-        if let endpoint = lastConnectedEndpoint {
-            attemptCachedConnect(to: endpoint)
+        reconnectStep()
+    }
+
+    private func tearDownConnection() {
+        stopHeartbeat()
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        streamer?.stop()
+        streamer = nil
+        browser?.stop()
+        browser = nil
+    }
+
+    /// Try the last known listener a few times (fast path after a blip), then fall back to Bonjour.
+    private func reconnectStep() {
+        if let endpoint = lastConnectedEndpoint, cachedRetryAttempts < StreamLogCore.cachedRetryLimit {
+            cachedRetryAttempts += 1
+            connect(to: endpoint, viaCache: true)
         } else {
+            isRetryingCachedEndpoint = false
             startBrowsing()
         }
     }
 
-    @MainActor
-    private func attemptCachedConnect(to endpoint: NWEndpoint) {
-        guard cachedRetryAttempts < StreamLogCore.cachedRetryLimit else {
-            isRetryingCachedEndpoint = false
-            startBrowsing()
-            return
-        }
-
-        isRetryingCachedEndpoint = true
-        cachedRetryAttempts += 1
-        connect(to: endpoint)
-    }
-
-    @MainActor
-    private func scheduleCachedRetry() {
-        guard lastConnectedEndpoint != nil else {
-            isRetryingCachedEndpoint = false
-            startBrowsing()
-            return
-        }
-
-        guard cachedRetryAttempts < StreamLogCore.cachedRetryLimit else {
-            isRetryingCachedEndpoint = false
-            startBrowsing()
-            return
-        }
-
+    private func scheduleReconnect(after delay: TimeInterval) {
         reconnectTask?.cancel()
         reconnectTask = Task { @MainActor [weak self] in
-            guard let self = self else { return }
-            let delay = UInt64(StreamLogCore.cachedRetryInterval * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: delay)
-            if Task.isCancelled {
-                return
-            }
-            guard let endpoint = self.lastConnectedEndpoint else {
-                self.isRetryingCachedEndpoint = false
-                self.startBrowsing()
-                return
-            }
-            self.attemptCachedConnect(to: endpoint)
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self = self, !Task.isCancelled else { return }
+            self.reconnectTask = nil
+            self.reconnectStep()
         }
     }
 
-    @MainActor
     private func startBrowsing() {
         browser?.stop()
-        let browser = BonjourBrowser(serviceType: serviceType)
+        let browser: BonjourBrowser = BonjourBrowser(serviceType: serviceType)
         browser.onService = { [weak self] endpoint in
-            self?.connect(to: endpoint)
+            self?.connect(to: endpoint, viaCache: false)
+        }
+        browser.onFailure = { [weak self] in
+            guard let self = self else { return }
+            self.browser = nil
+            self.scheduleReconnect(after: StreamLogCore.browseRestartDelay)
         }
         self.browser = browser
         browser.start()
     }
 
-    @MainActor
+    private func connect(to endpoint: NWEndpoint, viaCache: Bool) {
+        guard streamer == nil else { return }
+        browser?.stop()
+        browser = nil
+        isRetryingCachedEndpoint = viaCache
+
+        let streamer: TCPStreamer = TCPStreamer(
+            endpoint: endpoint,
+            connectTimeout: viaCache ? StreamLogCore.cachedConnectTimeout : TCPStreamer.defaultConnectTimeout
+        )
+        streamer.onReady = { [weak self] in
+            self?.handleConnectionReady()
+        }
+        streamer.onPong = { [weak self] in
+            self?.handlePong()
+        }
+        streamer.onWritable = { [weak self] in
+            self?.flushPending()
+        }
+        streamer.onDisconnect = { [weak self] in
+            self?.handleDisconnect()
+        }
+        self.streamer = streamer
+        streamer.start()
+    }
+
+    private func handleConnectionReady() {
+        guard let streamer = streamer else { return }
+        lastConnectedEndpoint = streamer.connectionEndpoint
+        cachedRetryAttempts = 0
+        isRetryingCachedEndpoint = false
+        startHeartbeat()
+        flushPending()
+    }
+
+    private func handleDisconnect() {
+        stopHeartbeat()
+        streamer?.stop()
+        streamer = nil
+        if !isRetryingCachedEndpoint {
+            // We were connected (or found via Bonjour): start a fresh round of cached retries.
+            cachedRetryAttempts = 0
+        }
+        scheduleReconnect(after: StreamLogCore.reconnectDelay)
+    }
+
+    // MARK: - Heartbeat
+
     private func startHeartbeat() {
-        heartbeatTask?.cancel()
+        stopHeartbeat()
         heartbeatTask = Task { @MainActor [weak self] in
-            guard let self = self else { return }
-            let interval = UInt64(StreamLogCore.pingInterval * 1_000_000_000)
+            let interval: UInt64 = UInt64(StreamLogCore.pingInterval * 1_000_000_000)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: interval)
-                if Task.isCancelled {
-                    return
-                }
+                guard let self = self, !Task.isCancelled else { return }
                 self.sendPing()
             }
         }
     }
 
-    @MainActor
     private func stopHeartbeat() {
         heartbeatTask?.cancel()
         heartbeatTask = nil
-        pingTimeoutTask?.cancel()
-        pingTimeoutTask = nil
-    }
-
-    @MainActor
-    private func handleConnectionReady() {
-        isConnecting = false
-        isConnected = true
-        if let endpoint = streamer?.connectionEndpoint {
-            lastConnectedEndpoint = endpoint
-        }
+        pongTimeoutTask?.cancel()
+        pongTimeoutTask = nil
         awaitingPong = false
-        isRetryingCachedEndpoint = false
-        cachedRetryAttempts = 0
-        startHeartbeat()
-        flushPendingLogEntries()
     }
 
-    @MainActor
-    private func handlePong() {
-        awaitingPong = false
-        pingTimeoutTask?.cancel()
-        pingTimeoutTask = nil
-    }
-
-    @MainActor
     private func sendPing() {
-        guard isConnected, let streamer = streamer, streamer.canSend else { return }
-
-        if awaitingPong {
-            handleConnectionDead()
-            return
-        }
+        guard let streamer = streamer, streamer.isReady, !awaitingPong else { return }
 
         awaitingPong = true
-        pingSequence += 1
-        let pingId = pingSequence
-        let ping = PingMessage(type: "ping", ts: Date().timeIntervalSince1970)
-        streamer.send(ping)
+        streamer.send(PingMessage(type: "ping", ts: Date().timeIntervalSince1970))
 
-        pingTimeoutTask?.cancel()
-        pingTimeoutTask = Task { @MainActor [weak self] in
-            guard let self = self else { return }
-            let timeout = UInt64(StreamLogCore.pongTimeout * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: timeout)
-            if Task.isCancelled {
-                return
-            }
-            guard self.awaitingPong, self.pingSequence == pingId else { return }
-            self.handleConnectionDead()
+        pongTimeoutTask?.cancel()
+        pongTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(StreamLogCore.pongTimeout * 1_000_000_000))
+            guard let self = self, !Task.isCancelled, self.awaitingPong else { return }
+            self.handleDisconnect()
         }
     }
 
-    @MainActor
-    private func handleConnectionDead() {
-        stopHeartbeat()
+    private func handlePong() {
         awaitingPong = false
-        pingSequence = 0
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        isConnected = false
-
-        if let streamer = streamer {
-            streamer.onReady = nil
-            streamer.onDisconnect = nil
-            streamer.onPong = nil
-            streamer.stop()
-        }
-        streamer = nil
-        isConnecting = false
-
-        if isRetryingCachedEndpoint {
-            scheduleCachedRetry()
-        } else {
-            beginReconnectSequence()
-        }
-    }
-
-    @MainActor
-    private func flushPendingLogEntries() {
-        guard isConnected, let streamer = streamer, streamer.canSend else { return }
-        let now = Date().timeIntervalSince1970
-        trimPendingLogEntries(now: now)
-        guard !pendingLogEntries.isEmpty else { return }
-        let entries = pendingLogEntries
-        pendingLogEntries.removeAll(keepingCapacity: false)
-        for entry in entries {
-            streamer.send(entry)
-        }
-    }
-
-    @MainActor
-    private func trimPendingLogEntries(now: TimeInterval) {
-        guard !pendingLogEntries.isEmpty else { return }
-        let cutoff = now - StreamLogCore.pendingWindow
-        pendingLogEntries.removeAll { $0.timestamp < cutoff }
-        let overflow = pendingLogEntries.count - StreamLogCore.pendingMaxEntries
-        if overflow > 0 {
-            pendingLogEntries.removeFirst(overflow)
-        }
-    }
-    #endif
-
-    private static func defaultDeviceInfo() -> (name: String, id: String) {
-        #if canImport(UIKit)
-        let name = UIDevice.current.name
-        let rawId = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
-        #else
-        let name = Host.current().localizedName ?? "Device"
-        let rawId = ProcessInfo.processInfo.globallyUniqueString
-        #endif
-
-        let compact = rawId.replacingOccurrences(of: "-", with: "")
-        let suffix = String(compact.suffix(4))
-        return (name: name, id: suffix.isEmpty ? "0000" : suffix)
+        pongTimeoutTask?.cancel()
+        pongTimeoutTask = nil
     }
 }
+#endif
