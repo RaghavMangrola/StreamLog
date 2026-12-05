@@ -2,137 +2,179 @@
 import Foundation
 import Network
 
+enum ConnectionStateAction: Equatable {
+    case ready
+    case fail
+    case ignore
+}
+
+/// `.waiting` is treated as a failure: NWConnection parks there indefinitely when the
+/// listener is gone (connection refused, service unresolvable), which would otherwise
+/// leave StreamLog stuck "connecting" forever.
+func connectionStateAction(for state: NWConnection.State) -> ConnectionStateAction {
+    switch state {
+    case .ready:
+        return .ready
+    case .waiting, .failed, .cancelled:
+        return .fail
+    default:
+        return .ignore
+    }
+}
+
+/// One TCP connection to a listener. All callbacks are delivered on the main queue.
+/// Once it disconnects it is spent; StreamLogCore creates a new one to reconnect.
 @MainActor
 final class TCPStreamer {
+    static let defaultConnectTimeout: TimeInterval = 5.0
+    static let maxInFlightSends: Int = 500
+
     private let endpoint: NWEndpoint
-    private let queue = DispatchQueue(label: "streamlog.tcp")
+    private let connectTimeout: TimeInterval
+    private let encoder: JSONEncoder = JSONEncoder()
     private var connection: NWConnection?
-    private var isReady = false
-    private var receiveBuffer = Data()
-    private var receiveTask: Task<Void, Never>?
+    private var lineBuffer: LineBuffer = LineBuffer()
+    private var connectTimeoutTask: Task<Void, Never>?
+    private var inFlightSends: Int = 0
+    private var hasDisconnected: Bool = false
+    private(set) var isReady: Bool = false
 
     var onReady: (@MainActor () -> Void)?
     var onDisconnect: (@MainActor () -> Void)?
     var onPong: (@MainActor () -> Void)?
+    /// Called when a backed-up socket drains enough to accept more log entries.
+    var onWritable: (@MainActor () -> Void)?
 
-    var canSend: Bool {
-        isReady && connection != nil
+    /// True when connected and the socket is not backed up.
+    var canSendLogs: Bool {
+        return isReady && inFlightSends < TCPStreamer.maxInFlightSends
     }
 
     var connectionEndpoint: NWEndpoint {
-        endpoint
+        return endpoint
     }
 
-    init(endpoint: NWEndpoint) {
+    init(endpoint: NWEndpoint, connectTimeout: TimeInterval = TCPStreamer.defaultConnectTimeout) {
         self.endpoint = endpoint
+        self.connectTimeout = connectTimeout
     }
 
     func start() {
-        stop()
+        guard connection == nil, !hasDisconnected else { return }
 
-        let connection = NWConnection(to: endpoint, using: .tcp)
+        let connection: NWConnection = NWConnection(to: endpoint, using: .tcp)
         connection.stateUpdateHandler = { [weak self] state in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.handleStateUpdate(state)
             }
         }
-
         self.connection = connection
-        connection.start(queue: queue)
+        connection.start(queue: .main)
+
+        let timeout: TimeInterval = connectTimeout
+        connectTimeoutTask = Task { @MainActor [weak self] in
+            let delay: UInt64 = UInt64(timeout * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: delay)
+            guard let self = self, !Task.isCancelled, !self.isReady else { return }
+            self.fail()
+        }
     }
 
+    /// Tears down without calling `onDisconnect`.
     func stop() {
-        receiveTask?.cancel()
-        receiveTask = nil
-        connection?.cancel()
-        connection = nil
-        isReady = false
-        receiveBuffer.removeAll(keepingCapacity: false)
+        hasDisconnected = true
+        teardown()
     }
 
     func send<T: Encodable>(_ message: T) {
         guard isReady, let connection = connection else { return }
 
+        let encoded: Data
         do {
-            var data = try JSONEncoder().encode(message)
-            data.append(0x0A)
-            connection.send(content: data, completion: .contentProcessed { error in
-                if error != nil {
-                    connection.cancel()
-                }
-            })
+            encoded = try encoder.encode(message)
         } catch {
             return
         }
+
+        var data: Data = encoded
+        data.append(0x0A)
+        inFlightSends += 1
+        connection.send(content: data, completion: .contentProcessed { [weak self] error in
+            MainActor.assumeIsolated {
+                self?.handleSendCompleted(error: error)
+            }
+        })
     }
 
-    private func startReceiving() {
-        receiveTask?.cancel()
-        receiveTask = Task { @MainActor [weak self] in
-            await self?.receiveLoop()
+    private func handleSendCompleted(error: NWError?) {
+        inFlightSends = max(0, inFlightSends - 1)
+        if error != nil {
+            fail()
+            return
+        }
+        if isReady && inFlightSends == TCPStreamer.maxInFlightSends / 2 {
+            onWritable?()
         }
     }
 
     private func handleStateUpdate(_ state: NWConnection.State) {
-        switch state {
+        guard !hasDisconnected else { return }
+        switch connectionStateAction(for: state) {
         case .ready:
             isReady = true
-            startReceiving()
+            connectTimeoutTask?.cancel()
+            connectTimeoutTask = nil
+            receiveNext()
             onReady?()
-        case .failed, .cancelled:
-            isReady = false
-            connection = nil
-            receiveTask?.cancel()
-            receiveTask = nil
-            onDisconnect?()
-        case .waiting:
-            isReady = false
-        default:
+        case .fail:
+            fail()
+        case .ignore:
             break
         }
     }
 
-    private func receiveLoop() async {
-        while !Task.isCancelled {
-            let (data, isComplete, error) = await receiveChunk()
-            if Task.isCancelled {
-                return
-            }
-
-            if let data, !data.isEmpty {
-                receiveBuffer.append(data)
-                handleReceiveBuffer()
-            }
-
-            if error != nil || isComplete {
-                connection?.cancel()
-                return
+    private func receiveNext() {
+        guard let connection = connection else { return }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
+            MainActor.assumeIsolated {
+                self?.handleReceive(data: data, isComplete: isComplete, error: error)
             }
         }
     }
 
-    private func receiveChunk() async -> (Data?, Bool, NWError?) {
-        guard let connection = connection else {
-            return (nil, true, nil)
-        }
+    private func handleReceive(data: Data?, isComplete: Bool, error: NWError?) {
+        guard !hasDisconnected else { return }
 
-        return await withCheckedContinuation { continuation in
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 1024) { data, _, isComplete, error in
-                continuation.resume(returning: (data, isComplete, error))
+        if let data = data, !data.isEmpty {
+            for line in lineBuffer.append(data) {
+                if isPongLine(line) {
+                    onPong?()
+                }
             }
         }
+
+        if error != nil || isComplete {
+            fail()
+            return
+        }
+        receiveNext()
     }
 
-    private func handleReceiveBuffer() {
-        let newline = Data([0x0A])
-        while let range = receiveBuffer.range(of: newline) {
-            let line = receiveBuffer.subdata(in: receiveBuffer.startIndex..<range.lowerBound)
-            receiveBuffer.removeSubrange(receiveBuffer.startIndex..<range.upperBound)
-            guard !line.isEmpty else { continue }
-            if let pong = try? JSONDecoder().decode(PongMessage.self, from: line), pong.type == "pong" {
-                onPong?()
-            }
-        }
+    private func fail() {
+        guard !hasDisconnected else { return }
+        hasDisconnected = true
+        teardown()
+        onDisconnect?()
+    }
+
+    private func teardown() {
+        isReady = false
+        connectTimeoutTask?.cancel()
+        connectTimeoutTask = nil
+        connection?.stateUpdateHandler = nil
+        connection?.cancel()
+        connection = nil
+        lineBuffer.reset()
     }
 }
 #endif

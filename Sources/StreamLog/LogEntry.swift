@@ -1,6 +1,6 @@
 import Foundation
 
-enum LogLevel: String, Codable {
+enum LogLevel: String, Codable, Sendable {
     case debug
     case info
     case notice
@@ -8,7 +8,7 @@ enum LogLevel: String, Codable {
     case error
 }
 
-struct LogEntry: Codable {
+struct LogEntry: Codable, Sendable, Equatable {
     let timestamp: Double
     let subsystem: String
     let category: String
