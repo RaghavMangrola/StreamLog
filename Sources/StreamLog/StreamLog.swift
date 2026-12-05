@@ -92,6 +92,7 @@ final class StreamLogCore {
     /// connect timeout fires, so keep cached attempts short before falling back to browsing.
     private static let cachedConnectTimeout: TimeInterval = 2.0
     private static let browseRestartDelay: TimeInterval = 2.0
+    private static let browseRestartMaxDelay: TimeInterval = 30.0
     private static let pendingWindow: TimeInterval = 120.0
     private static let pendingMaxEntries: Int = 1000
 
@@ -106,6 +107,7 @@ final class StreamLogCore {
     private var cachedRetryAttempts: Int = 0
     private var isRetryingCachedEndpoint: Bool = false
     private var reconnectTask: Task<Void, Never>?
+    private var consecutiveBrowseFailures: Int = 0
 
     private var heartbeatTask: Task<Void, Never>?
     private var pongTimeoutTask: Task<Void, Never>?
@@ -244,10 +246,18 @@ final class StreamLogCore {
         browser.onFailure = { [weak self] in
             guard let self = self else { return }
             self.browser = nil
-            self.scheduleReconnect(after: StreamLogCore.browseRestartDelay)
+            self.consecutiveBrowseFailures += 1
+            self.scheduleReconnect(after: StreamLogCore.browseRestartDelay(afterFailures: self.consecutiveBrowseFailures))
         }
         self.browser = browser
         browser.start()
+    }
+
+    /// 2s, 4s, 8s, 16s, then 30s: a misconfigured Info.plist fails every time, so don't spin.
+    static func browseRestartDelay(afterFailures failures: Int) -> TimeInterval {
+        let exponent: Int = max(0, min(failures - 1, 10))
+        let delay: TimeInterval = StreamLogCore.browseRestartDelay * pow(2.0, Double(exponent))
+        return min(delay, StreamLogCore.browseRestartMaxDelay)
     }
 
     private func connect(to endpoint: NWEndpoint, viaCache: Bool) {
@@ -279,6 +289,7 @@ final class StreamLogCore {
     private func handleConnectionReady() {
         guard let streamer = streamer else { return }
         lastConnectedEndpoint = streamer.connectionEndpoint
+        consecutiveBrowseFailures = 0
         cachedRetryAttempts = 0
         isRetryingCachedEndpoint = false
         startHeartbeat()

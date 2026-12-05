@@ -6,7 +6,7 @@
 - Returning to the foreground no longer tears down a healthy connection; it sends a ping instead.
 - Log entries are handed to the main actor through a single `AsyncStream`, guaranteeing order and removing a per-log `Task`.
 - Configuration is lock-protected, fixing a data race between `configure` and logging threads.
-- Bonjour browse failures restart after 2s and report missing Local Network permission to the console.
+- Bonjour browse failures restart with backoff (2s up to 30s) and report, once, a service type missing from `NSBonjourServices` (`NoAuth`) or denied Local Network permission.
 - Socket backpressure: at most 500 in-flight sends; overflow goes to the pending buffer.
 - `StreamLogger` is `Sendable`; call-site file names use `#fileID` (no absolute paths in binaries).
 - `.error` maps to OSLog `.error` instead of `.fault`.

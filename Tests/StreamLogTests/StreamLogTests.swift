@@ -105,6 +105,12 @@ final class StreamLogTests: XCTestCase {
 
     // MARK: - Connection state handling
 
+    @MainActor
+    func testBrowseRestartBacksOffAndCaps() {
+        let delays: [TimeInterval] = (1...7).map { StreamLogCore.browseRestartDelay(afterFailures: $0) }
+        XCTAssertEqual(delays, [2, 4, 8, 16, 30, 30, 30])
+    }
+
     func testWaitingIsTreatedAsFailure() {
         let refused: NWConnection.State = .waiting(NWError.posix(.ECONNREFUSED))
         XCTAssertEqual(connectionStateAction(for: refused), .fail)

@@ -8,7 +8,8 @@ import dnssd
 final class BonjourBrowser {
     private let serviceType: String
     private var browser: NWBrowser?
-    private var lastReportedProblem: String?
+    /// Shared across browser instances so a persistent problem is reported once, not on every restart.
+    private static var lastReportedProblem: String?
 
     var onService: (@MainActor (NWEndpoint) -> Void)?
     /// Called when browsing fails outright; the owner should restart it later.
@@ -57,7 +58,7 @@ final class BonjourBrowser {
     private func handle(state: NWBrowser.State) {
         switch state {
         case .ready:
-            lastReportedProblem = nil
+            BonjourBrowser.lastReportedProblem = nil
         case .waiting(let error):
             report(error: error)
         case .failed(let error):
@@ -71,15 +72,18 @@ final class BonjourBrowser {
 
     private func report(error: NWError) {
         let message: String
-        if case .dns(let code) = error, code == DNSServiceErrorType(kDNSServiceErr_PolicyDenied) {
-            message = "Local network access denied. Add NSLocalNetworkUsageDescription and "
-                + "NSBonjourServices (containing \(serviceType)) to Info.plist, and allow "
-                + "Local Network access in Settings."
+        if case .dns(let code) = error, code == DNSServiceErrorType(kDNSServiceErr_NoAuth) {
+            // Seen when the service type is missing from the app's NSBonjourServices.
+            message = "Bonjour browse for \(serviceType) not authorized. Add \(serviceType) to "
+                + "NSBonjourServices and set NSLocalNetworkUsageDescription in Info.plist."
+        } else if case .dns(let code) = error, code == DNSServiceErrorType(kDNSServiceErr_PolicyDenied) {
+            message = "Local network access denied for \(serviceType). Allow Local Network access "
+                + "for this app in Settings > Privacy & Security > Local Network."
         } else {
             message = "Bonjour browse for \(serviceType) failed: \(error)"
         }
-        guard message != lastReportedProblem else { return }
-        lastReportedProblem = message
+        guard message != BonjourBrowser.lastReportedProblem else { return }
+        BonjourBrowser.lastReportedProblem = message
         StreamLogDiagnostics.warn(message)
     }
 }
